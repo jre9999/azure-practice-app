@@ -1,0 +1,94 @@
+name: app
+
+on:
+  push:
+    branches: [main]
+    paths: ['app/**', '.github/workflows/app.yml']
+  pull_request:
+    branches: [main]
+    paths: ['app/**', '.github/workflows/app.yml']
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  APP_NAME: sampleapp
+  NODE_VERSION: '22'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - name: Package (prod deps only)
+        run: |
+          npm prune --omit=dev
+          zip -r ../app.zip . -x '*.git*' 'test/*'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: app.zip
+
+  # Build once, deploy the same artifact to every environment
+  deploy-dev:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy zip
+        id: deploy
+        run: |
+          RG=rg-${APP_NAME}-dev
+          SITE=$(az webapp list -g $RG --query "[0].name" -o tsv)
+          az webapp deploy -g $RG -n $SITE --src-path app.zip --type zip
+          echo "url=https://$(az webapp show -g $RG -n $SITE --query defaultHostName -o tsv)" >> $GITHUB_OUTPUT
+      - name: Smoke test
+        run: curl --fail --retry 10 --retry-delay 10 --retry-all-errors "${{ steps.deploy.outputs.url }}/health"
+
+  deploy-prod:
+    needs: deploy-dev
+    runs-on: ubuntu-latest
+    environment:
+      name: prod
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy zip
+        id: deploy
+        run: |
+          RG=rg-${APP_NAME}-prod
+          SITE=$(az webapp list -g $RG --query "[0].name" -o tsv)
+          az webapp deploy -g $RG -n $SITE --src-path app.zip --type zip
+          echo "url=https://$(az webapp show -g $RG -n $SITE --query defaultHostName -o tsv)" >> $GITHUB_OUTPUT
+      - name: Smoke test
+        run: curl --fail --retry 10 --retry-delay 10 --retry-all-errors "${{ steps.deploy.outputs.url }}/health"
